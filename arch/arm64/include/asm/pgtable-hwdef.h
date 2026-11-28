@@ -187,6 +187,15 @@
 #define PTE_ADDR_HIGH_SHIFT	42
 #define PHYS_TO_PTE_ADDR_MASK	GENMASK_ULL(49, 8)
 #endif
+#else
+/*
+ * With <=48-bit physical addresses a descriptor has no high output-address
+ * bits, so PTE_ADDR_HIGH is empty. Defining it (rather than leaving it
+ * undefined) lets generic code reference it without a CONFIG_ARM64_PA_BITS_52
+ * guard.
+ */
+#define PTE_ADDR_HIGH		(_AT(pteval_t, 0))
+#define PTE_ADDR_HIGH_SHIFT	0
 #endif
 
 /*
