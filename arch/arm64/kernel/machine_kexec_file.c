@@ -37,18 +37,35 @@ int arch_kexec_kernel_image_probe(struct kimage *image, void *buf,
 
 	for (fops = &kexec_file_loaders[0]; *fops; ++fops) {
 		/*
-		 * Crash kernels need to be confined to the crashkernel
-		 * region, which the EFI loader does not support.
+		 * For a crash kernel, prefer the raw Image loader: a plain Image
+		 * loads directly, which is cheaper (no decompressed copy reserved
+		 * in crashk_res) and works even when the current kernel did not
+		 * boot via EFI. Defer the EFI loader to the fallback below, where
+		 * it handles the PE-only crash kernels (UKI, zboot) that the raw
+		 * loader declines. For a normal kexec the EFI loader keeps its
+		 * priority.
 		 */
 		if (IS_ENABLED(CONFIG_KEXEC_EFI_STUB) &&
 		    *fops == &kexec_efi_ops && image->type == KEXEC_TYPE_CRASH)
 			continue;
-
 		if (!(*fops)->probe(buf, buf_len)) {
 			image->fops = *fops;
 			return 0;
 		}
 	}
+
+#if defined(CONFIG_KEXEC_EFI_STUB) && defined(CONFIG_CRASH_DUMP)
+	/*
+	 * EFI loader as the crash fallback for PE-only images (UKI, zboot).
+	 * Only reachable with CONFIG_CRASH_DUMP, since image->type is never
+	 * KEXEC_TYPE_CRASH otherwise.
+	 */
+	if (image->type == KEXEC_TYPE_CRASH &&
+	    !kexec_efi_ops.probe(buf, buf_len)) {
+		image->fops = &kexec_efi_ops;
+		return 0;
+	}
+#endif
 	return -ENOEXEC;
 }
 
