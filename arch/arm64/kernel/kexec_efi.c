@@ -280,7 +280,7 @@ static u64 idmap_tcr_el2(void)
 
 #define RESUME_SCTLR_EL1	(INIT_SCTLR_EL1_MMU_OFF | SCTLR_ELx_M | \
 				 SCTLR_ELx_C | SCTLR_ELx_I | SCTLR_ELx_SA)
-#define RESUME_SCTLR_EL2	(SCTLR_EL2_RES1 | ENDIAN_SET_EL2 | SCTLR_ELx_M | \
+#define RESUME_SCTLR_EL2	(SCTLR_EL2_RES1 | SCTLR_ELx_M | \
 				 SCTLR_ELx_C | SCTLR_ELx_I | SCTLR_ELx_SA)
 
 static bool is_usable_ram(const efi_memory_desc_t *md)
