@@ -385,6 +385,45 @@ static int add_prefix(struct efi_kexec_region **r, unsigned long *n,
 			  EFI_BOOT_SERVICES_DATA, attr, 0);
 }
 
+#ifdef CONFIG_CRASH_DUMP
+/*
+ * Emit the gap [lo, hi), which lies outside crashk_res, for a crash kernel.
+ * Parts that fall in an additional usable crashkernel window (crashk_low_res,
+ * or a crashk_cma_ranges[] entry - passed in @win, sorted ascending and
+ * half-open) are presented as EFI_BOOT_SERVICES_DATA so the crash kernel can
+ * use them, e.g. as low DMA memory for crashkernel=,high or as CMA: arm64
+ * treats that type as System RAM after ExitBootServices(). It is deliberately
+ * not EFI_CONVENTIONAL_MEMORY, which the efiloader may allocate from (and
+ * cannot describe here anyway, as these windows are not identity mapped) -
+ * so the loader does not place the image there, which would defeat the point
+ * of a separate low window. Everything else is EFI_RESERVED_TYPE: the crashed
+ * kernel's memory, read as oldmem for the dump.
+ */
+static int add_crash_gap(struct efi_kexec_region **r, unsigned long *n,
+			 unsigned long *max, u64 lo, u64 hi,
+			 const struct range *win, int nr_win, u64 attr)
+{
+	u64 pos = lo;
+	int i, ret;
+
+	for (i = 0; i < nr_win && pos < hi; i++) {
+		u64 ws = max_t(u64, win[i].start, pos);
+		u64 we = min_t(u64, win[i].end, hi);
+
+		if (we <= ws)
+			continue;
+		ret = add_region(r, n, max, pos, ws - pos,
+				 EFI_RESERVED_TYPE, attr, 0) ?:
+		      add_region(r, n, max, ws, we - ws,
+				 EFI_BOOT_SERVICES_DATA, attr, 0);
+		if (ret)
+			return ret;
+		pos = we;
+	}
+	return add_region(r, n, max, pos, hi - pos, EFI_RESERVED_TYPE, attr, 0);
+}
+#endif
+
 /*
  * Describe all of memory to the EFI runtime, based on the firmware's memory
  * map: memory that is in use by this kernel becomes EfiBootServicesData, so
@@ -411,6 +450,10 @@ static int build_regions(struct kexec_efi_data *d,
 	efi_memory_desc_t *md;
 	int ret = 0;
 #ifdef CONFIG_CRASH_DUMP
+	/* additional usable crashkernel windows (low DMA, CMA), sorted ascending */
+	struct range extra_win[1 + CRASHKERNEL_CMA_RANGES_MAX];
+	int nr_extra = 0;
+
 	/*
 	 * Describe the elfcorehdr as EFI_ACPI_RECLAIM_MEMORY only on the ACPI
 	 * crash path, where it is the sole thing keeping the header mapped and
@@ -426,6 +469,36 @@ static int build_regions(struct kexec_efi_data *d,
 		hole_base = d->elfcorehdr_base;
 		hole_end = d->elfcorehdr_base + d->elfcorehdr_size;
 		hole_type = EFI_ACPI_RECLAIM_MEMORY;
+	}
+
+	/*
+	 * crashk_res is not the only memory the crash kernel may use:
+	 * crashkernel=,high adds a low window (crashk_low_res) for DMA, and a
+	 * CMA crashkernel adds crashk_cma_ranges[]. These lie outside crashk_res
+	 * and must also be presented as usable (the generic DT path lists them in
+	 * linux,usable-memory-range). Collect them, sorted ascending, so the
+	 * descriptor loop below can make them usable rather than reserved.
+	 */
+	if (d->crash) {
+		int i, j;
+
+		if (crashk_low_res.end) {
+			extra_win[nr_extra].start = crashk_low_res.start;
+			extra_win[nr_extra].end = crashk_low_res.end + 1;
+			nr_extra++;
+		}
+		for (i = 0; i < crashk_cma_cnt; i++) {
+			extra_win[nr_extra].start = crashk_cma_ranges[i].start;
+			extra_win[nr_extra].end = crashk_cma_ranges[i].end + 1;
+			nr_extra++;
+		}
+		for (i = 1; i < nr_extra; i++) {
+			struct range t = extra_win[i];
+
+			for (j = i; j > 0 && extra_win[j - 1].start > t.start; j--)
+				extra_win[j] = extra_win[j - 1];
+			extra_win[j] = t;
+		}
 	}
 #endif
 
@@ -444,15 +517,16 @@ static int build_regions(struct kexec_efi_data *d,
 		}
 
 		/*
-		 * For a crash kernel, only the crashkernel region may be used:
-		 * the rest of RAM holds the crashed kernel's state (dumped via
-		 * /proc/vmcore) and must not be handed to the incoming kernel as
-		 * usable memory. Present the part of this entry that lies outside
-		 * crashk_res as EFI_RESERVED_TYPE, and restrict the usable window
-		 * [ustart, uend) to the intersection with crashk_res. (The
-		 * reserved memory is still readable as oldmem for the dump.)
-		 * For a normal kexec d->crash is false, so this block is skipped
-		 * entirely and ustart/uend stay start/end.
+		 * For a crash kernel, memory outside the crashkernel windows
+		 * holds the crashed kernel's state (dumped via /proc/vmcore) and
+		 * must not be handed to the incoming kernel as usable memory.
+		 * Restrict the main usable window [ustart, uend) to the
+		 * intersection with crashk_res, and hand the parts of this entry
+		 * that lie outside crashk_res to add_crash_gap(), which keeps any
+		 * additional crashkernel windows (low DMA, CMA) usable and marks
+		 * the rest EFI_RESERVED_TYPE. (The reserved memory is still
+		 * readable as oldmem for the dump.) For a normal kexec d->crash is
+		 * false, so this block is skipped and ustart/uend stay start/end.
 		 */
 #ifdef CONFIG_CRASH_DUMP
 		if (d->crash) {
@@ -460,10 +534,10 @@ static int build_regions(struct kexec_efi_data *d,
 			uend = min_t(u64, end, crashk_res.end + 1);
 			if (ustart >= uend)
 				ustart = uend = start;
-			ret = add_region(&r, &n, &max, start, ustart - start,
-					 EFI_RESERVED_TYPE, md->attribute, 0) ?:
-			      add_region(&r, &n, &max, uend, end - uend,
-					 EFI_RESERVED_TYPE, md->attribute, 0);
+			ret = add_crash_gap(&r, &n, &max, start, ustart,
+					    extra_win, nr_extra, md->attribute) ?:
+			      add_crash_gap(&r, &n, &max, uend, end,
+					    extra_win, nr_extra, md->attribute);
 			if (ret)
 				break;
 		}
