@@ -245,6 +245,25 @@ Dump-capture kernel config options (Arch Dependent, arm64)
   on non-VHE systems even if it is configured. This is because the CPU
   will not be reset to EL2 on panic.
 
+- A PE-format capture kernel (a UKI or an EFI zboot image) can be loaded
+  through its EFI stub by the in-kernel EFI loader (CONFIG_KEXEC_EFI_STUB),
+  which runs the stub against a synthesized EFI environment. The loader's own
+  working memory is confined to the crashkernel region (crashk_res); where
+  crashkernel=,high or ,cma reserve additional low or CMA windows, those are
+  passed to the capture kernel as usable memory, as on the generic path. On
+  such a boot the elfcorehdr address is passed to the capture kernel on its
+  command line via elfcorehdr=; on a device-tree system it is additionally
+  passed through the linux,elfcorehdr property. Two limitations currently
+  apply to a crash kernel loaded this way:
+
+  - It will not survive a hibernate/resume cycle (the staged image is not
+    part of the hibernation snapshot), so it must be reloaded after resuming
+    from hibernation.
+
+  - dm-crypt keys configured for an encrypted dump target are not passed to
+    the capture kernel, so this loader cannot be used to dump to a target
+    that needs those keys.
+
 crashkernel syntax
 ===========================
 1) crashkernel=size@offset

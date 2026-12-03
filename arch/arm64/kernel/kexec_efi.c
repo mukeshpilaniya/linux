@@ -19,6 +19,8 @@
 #define pr_fmt(fmt)	"kexec_efi: " fmt
 
 #include <linux/acpi.h>
+#include <linux/crash_core.h>
+#include <linux/crash_reserve.h>
 #include <linux/efi.h>
 #include <linux/gfp.h>
 #include <linux/kexec.h>
@@ -38,6 +40,7 @@
 #include <asm/kexec_efi.h>
 #include <asm/mmu_context.h>
 #include <asm/neon.h>
+#include <asm/setup.h>
 #include <asm/sysreg.h>
 #include <asm/virt.h>
 
@@ -87,6 +90,12 @@ struct kexec_efi_data {
 	unsigned long		nr_pages;
 	phys_addr_t		base;
 	size_t			size;
+	/* KEXEC_TYPE_CRASH: the loader's working region is carved from crashk_res */
+	bool			crash;
+
+	/* elfcorehdr placed in-region for crash; reserved in the EFI memmap */
+	phys_addr_t		elfcorehdr_base;
+	u64			elfcorehdr_size;
 
 	/* the stack the image runs on at load time and after resume */
 	phys_addr_t		stack_top;
@@ -106,6 +115,13 @@ struct kexec_efi_data {
 
 #define PT_POOL_SIZE		SZ_64K
 #define RESUME_AREA_SIZE	SZ_4K
+
+/*
+ * Tail of crashk_res reserved for the two control pages the kexec core
+ * allocates for a crash image after ->load() returns: the control_code page
+ * and the vmcoreinfo page (the swap page is not allocated for crash images).
+ */
+#define KEXEC_EFI_CRASH_CTRL_SIZE	(2 * PAGE_SIZE)
 
 /* The image being loaded - kexec_file_load() calls are serialized */
 static struct kexec_efi_data *efi_kexec_cur;
@@ -336,6 +352,40 @@ static int add_region(struct efi_kexec_region **r, unsigned long *n,
 }
 
 /*
+ * Emit [base, end) as EfiBootServicesData (reclaimed by the incoming kernel),
+ * but carve out the part that intersects the hole [hole_base, hole_end) as
+ * hole_type. This is used to describe the elfcorehdr as EFI_ACPI_RECLAIM_MEMORY
+ * on the ACPI crash path: arm64 keeps that type in the linear map (so the crash
+ * kernel can read the elfcorehdr via phys_to_virt()) and memblock_reserve()s it
+ * (so it is not overwritten before /proc/vmcore is read) - see reserve_regions()
+ * in drivers/firmware/efi/efi-init.c.
+ *
+ * The intersection is used rather than requiring the whole hole to fit inside
+ * [base, end): the efiloader region may span several firmware memory map
+ * entries, and a boundary falling inside the elfcorehdr would otherwise leave
+ * the split-off part described as plain, reclaimable EfiBootServicesData. An
+ * empty hole (hole_base >= hole_end) degenerates to a single range.
+ */
+static int add_prefix(struct efi_kexec_region **r, unsigned long *n,
+		      unsigned long *max, u64 base, u64 end,
+		      u64 hole_base, u64 hole_end, u32 hole_type, u64 attr)
+{
+	u64 hb = max(hole_base, base);
+	u64 he = min(hole_end, end);
+
+	if (he > hb)
+		return add_region(r, n, max, base, hb - base,
+				  EFI_BOOT_SERVICES_DATA, attr, 0) ?:
+		       add_region(r, n, max, hb, he - hb,
+				  hole_type, attr, 0) ?:
+		       add_region(r, n, max, he, end - he,
+				  EFI_BOOT_SERVICES_DATA, attr, 0);
+
+	return add_region(r, n, max, base, end - base,
+			  EFI_BOOT_SERVICES_DATA, attr, 0);
+}
+
+/*
  * Describe all of memory to the EFI runtime, based on the firmware's memory
  * map: memory that is in use by this kernel becomes EfiBootServicesData, so
  * that the incoming kernel will treat it as free memory after the image calls
@@ -356,12 +406,33 @@ static int build_regions(struct kexec_efi_data *d,
 	u64 astart = d->alloc_start, aend = d->base + d->size;
 	struct efi_kexec_region *r = NULL;
 	unsigned long n = 0, max = 0;
+	u64 hole_base = 0, hole_end = 0;
+	u32 hole_type = EFI_BOOT_SERVICES_DATA;
 	efi_memory_desc_t *md;
 	int ret = 0;
+#ifdef CONFIG_CRASH_DUMP
+	/*
+	 * Describe the elfcorehdr as EFI_ACPI_RECLAIM_MEMORY only on the ACPI
+	 * crash path, where it is the sole thing keeping the header mapped and
+	 * reserved. On the DT path of_kexec_alloc_and_setup_fdt() emits
+	 * linux,elfcorehdr and a /memreserve/ entry instead, and marking the
+	 * header EFI_ACPI_RECLAIM_MEMORY as well would make the crash kernel
+	 * memblock_reserve() it twice (reserve_regions() before, then
+	 * fdt_reserve_elfcorehdr()), which warns "elfcorehdr is overlapped". So
+	 * leave it as reclaimable EfiBootServicesData there and let the DT
+	 * reservation cover it.
+	 */
+	if (d->crash && !acpi_disabled) {
+		hole_base = d->elfcorehdr_base;
+		hole_end = d->elfcorehdr_base + d->elfcorehdr_size;
+		hole_type = EFI_ACPI_RECLAIM_MEMORY;
+	}
+#endif
 
 	for_each_efi_memory_desc(md) {
 		u64 start = md->phys_addr;
 		u64 end = start + (md->num_pages << EFI_PAGE_SHIFT);
+		u64 ustart = start, uend = end;
 		u64 lo, hi;
 
 		if (!is_usable_ram(md)) {
@@ -372,18 +443,53 @@ static int build_regions(struct kexec_efi_data *d,
 			continue;
 		}
 
-		/* the part of this entry that the EFI runtime may allocate from */
-		lo = max(start, astart);
-		hi = min(end, aend);
-		if (lo >= hi)
-			lo = hi = end;
+		/*
+		 * For a crash kernel, only the crashkernel region may be used:
+		 * the rest of RAM holds the crashed kernel's state (dumped via
+		 * /proc/vmcore) and must not be handed to the incoming kernel as
+		 * usable memory. Present the part of this entry that lies outside
+		 * crashk_res as EFI_RESERVED_TYPE, and restrict the usable window
+		 * [ustart, uend) to the intersection with crashk_res. (The
+		 * reserved memory is still readable as oldmem for the dump.)
+		 * For a normal kexec d->crash is false, so this block is skipped
+		 * entirely and ustart/uend stay start/end.
+		 */
+#ifdef CONFIG_CRASH_DUMP
+		if (d->crash) {
+			ustart = max_t(u64, start, crashk_res.start);
+			uend = min_t(u64, end, crashk_res.end + 1);
+			if (ustart >= uend)
+				ustart = uend = start;
+			ret = add_region(&r, &n, &max, start, ustart - start,
+					 EFI_RESERVED_TYPE, md->attribute, 0) ?:
+			      add_region(&r, &n, &max, uend, end - uend,
+					 EFI_RESERVED_TYPE, md->attribute, 0);
+			if (ret)
+				break;
+		}
+#endif
 
-		ret = add_region(&r, &n, &max, start, lo - start,
-				 EFI_BOOT_SERVICES_DATA, md->attribute, 0) ?:
+		/* the part of the usable window that the EFI runtime may allocate from */
+		lo = max(ustart, astart);
+		hi = min(uend, aend);
+		if (lo >= hi)
+			lo = hi = uend;
+
+		/*
+		 * The prefix [ustart, lo) holds the efiloader's static data as
+		 * reclaimable EfiBootServicesData. On the ACPI crash path the
+		 * elfcorehdr lives here too, and add_prefix() carves it out as
+		 * EFI_ACPI_RECLAIM_MEMORY (hole_type) so the crash kernel keeps it
+		 * mapped and reserved; otherwise the hole is empty and the whole
+		 * prefix is EfiBootServicesData.
+		 */
+		ret = add_prefix(&r, &n, &max, ustart, lo,
+				 hole_base, hole_end, hole_type,
+				 md->attribute) ?:
 		      add_region(&r, &n, &max, lo, hi - lo,
 				 EFI_CONVENTIONAL_MEMORY, md->attribute,
 				 EFI_KEXEC_REGION_ALLOCATABLE) ?:
-		      add_region(&r, &n, &max, hi, end - hi,
+		      add_region(&r, &n, &max, hi, uend - hi,
 				 EFI_BOOT_SERVICES_DATA, md->attribute, 0);
 		if (ret)
 			break;
@@ -666,10 +772,9 @@ static void *kexec_efi_load(struct kimage *image, char *kernel,
 	unsigned long nr_tables, nr_regions;
 	phys_addr_t next;
 	void *fdt = NULL;
+	char *crash_cmdline = NULL;
+	size_t need;
 	long ret;
-
-	if (image->type == KEXEC_TYPE_CRASH)
-		return ERR_PTR(-EOPNOTSUPP);
 
 	if (!efi_enabled(EFI_MEMMAP)) {
 		pr_err("No EFI memory map available\n");
@@ -685,22 +790,113 @@ static void *kexec_efi_load(struct kimage *image, char *kernel,
 		return ERR_PTR(-ENOMEM);
 
 	/*
-	 * Allocate a naturally aligned, physically contiguous region that is
-	 * large enough for the image, a decompressed copy of the kernel, the
-	 * initrd and the EFI runtime's own data structures.
+	 * The image needs a physically contiguous region large enough for the
+	 * image, a decompressed copy of the kernel, the initrd and the EFI
+	 * runtime's own data structures. The non-crash path rounds this up to a
+	 * power of two (with a 128 MiB floor) for alloc_contig_pages(); the crash
+	 * path sizes against crashk_res below.
 	 */
-	d->size = roundup_pow_of_two(max(SZ_128M, SZ_64M + 4 * kernel_len +
-						  initrd_len));
-	d->nr_pages = d->size >> PAGE_SHIFT;
-	d->pages = alloc_contig_pages(d->nr_pages, GFP_KERNEL | __GFP_NOWARN,
-				      numa_mem_id(), NULL);
-	if (!d->pages) {
-		pr_err("Failed to allocate %zu MiB of contiguous memory\n",
-		       d->size / SZ_1M);
-		ret = -ENOMEM;
+	need = SZ_64M + 4 * kernel_len + initrd_len;
+
+	if (image->type == KEXEC_TYPE_CRASH) {
+#ifdef CONFIG_CRASH_DUMP
+		u64 avail;
+
+		/*
+		 * The loader's working region is carved from the reserved
+		 * crashkernel region (crashk_res): the rest of memory holds the
+		 * crashed kernel's state that will be dumped via /proc/vmcore and
+		 * must not be touched. crashk_res is already reserved and
+		 * physically contiguous, so carve the region from its base instead
+		 * of allocating from general memory. (The capture kernel is also
+		 * given crashk_low_res and any CMA windows as usable memory; see
+		 * build_regions().) d->pages stays NULL so kexec_efi_free() does
+		 * not try to free this reserved memory.
+		 */
+		if (!crashk_res.end) {
+			pr_err("No crashkernel region reserved\n");
+			ret = -ENOMEM;
+			goto out_free;
+		}
+		/*
+		 * Use the whole crashk_res, reserving KEXEC_EFI_CRASH_CTRL_SIZE
+		 * at the tail for the control pages the kexec core allocates
+		 * after ->load() (control_code and vmcoreinfo), which
+		 * image->control_page is pointed at below. Unlike the non-crash
+		 * path, do not round up to a power of two: d->base is already
+		 * 2 MiB aligned and the idmap only needs 2 MiB alignment, so a
+		 * power-of-two region would just make common reservations
+		 * (crashkernel=128M/256M) fail to fit.
+		 */
+		if (resource_size(&crashk_res) <= KEXEC_EFI_CRASH_CTRL_SIZE)
+			avail = 0;
+		else
+			avail = ALIGN_DOWN(resource_size(&crashk_res) -
+					   KEXEC_EFI_CRASH_CTRL_SIZE, SZ_2M);
+		if (avail < need) {
+			pr_err("crashkernel region too small: need %llu KiB usable, have %llu KiB usable\n",
+			       (u64)need >> 10, (u64)avail >> 10);
+			ret = -ENOMEM;
+			goto out_free;
+		}
+		d->size = avail;
+		d->base = crashk_res.start;
+		d->crash = true;
+		/*
+		 * crashk_res.start is CRASH_ALIGN (2 MiB) aligned, which covers
+		 * the stack's THREAD_ALIGN and the page tables' 4 KiB alignment.
+		 */
+		if (!IS_ALIGNED(d->base, THREAD_ALIGN)) {
+			pr_err("crashkernel region base not %lu-byte aligned\n",
+			       (unsigned long)THREAD_ALIGN);
+			ret = -EINVAL;
+			goto out_free;
+		}
+		/*
+		 * The EFI loader adds no segments, so the crash control-page
+		 * allocator (kimage_alloc_crash_control_pages()) has nothing to
+		 * steer it away from our region: starting from
+		 * image->control_page (== crashk_res.start, set by
+		 * kimage_file_alloc_init()) it would hand out the control_code
+		 * and vmcoreinfo pages from the very start of the region, on top
+		 * of the image's stack. Point it past our region instead, at the
+		 * tail of crashk_res, which d->size left free above.
+		 */
+		image->control_page = d->base + d->size;
+
+		/*
+		 * The staged image lives in crashk_res with no kexec segments,
+		 * so crash_is_nosave() excludes it from the hibernation image
+		 * and it would not survive a hibernate/resume cycle. Warn; the
+		 * crash kernel must be reloaded after resuming from hibernation.
+		 */
+		if (IS_ENABLED(CONFIG_HIBERNATION))
+			pr_warn_once("crash kernel loaded via the EFI loader will not survive hibernation; reload it after resume\n");
+		/*
+		 * crash_load_dm_crypt_keys() is not wired up on this path yet,
+		 * so encrypted-dump keys configured via configfs are not passed
+		 * to the crash kernel.
+		 */
+		if (IS_ENABLED(CONFIG_CRASH_DM_CRYPT))
+			pr_warn_once("dm-crypt keys are not delivered to crash kernels loaded via the EFI loader\n");
+#else
+		ret = -EOPNOTSUPP;
 		goto out_free;
+#endif
+	} else {
+		d->size = roundup_pow_of_two(max(SZ_128M, need));
+		d->nr_pages = d->size >> PAGE_SHIFT;
+		d->pages = alloc_contig_pages(d->nr_pages, GFP_KERNEL | __GFP_NOWARN,
+					      numa_mem_id(), NULL);
+		if (!d->pages) {
+			pr_err("Failed to allocate %zu MiB of contiguous memory\n",
+			       d->size / SZ_1M);
+			ret = -ENOMEM;
+			goto out_free;
+		}
+		d->base = page_to_phys(d->pages);
 	}
-	d->base = page_to_phys(d->pages);
+
 	if (d->base + d->size > BIT_ULL(IDMAP_VA_BITS)) {
 		ret = -ENOMEM;
 		goto out_free;
@@ -746,6 +942,56 @@ static void *kexec_efi_load(struct kimage *image, char *kernel,
 		.runtime_services_supported = fw_runtime_usable() ?
 					      efi.runtime_supported_mask : 0,
 	};
+
+#ifdef CONFIG_CRASH_DUMP
+	if (d->crash) {
+		void *hdrs;
+		unsigned long hdrs_sz;
+
+		/*
+		 * Generate the elf core header describing the crashed kernel's
+		 * memory, place it in the region (reserved in the EFI memmap by
+		 * build_regions() so the crash kernel keeps it), and tell the
+		 * crash kernel where to find it. On ACPI there is no FDT, so pass
+		 * the address via the command line; on DT,
+		 * of_kexec_alloc_and_setup_fdt() also emits linux,elfcorehdr.
+		 */
+		ret = crash_prepare_headers(true, &hdrs, &hdrs_sz, NULL);
+		if (ret) {
+			pr_err("Preparing elf core header failed\n");
+			goto out_free;
+		}
+		image->elf_headers = hdrs;
+		image->elf_headers_sz = hdrs_sz;
+
+		d->elfcorehdr_base = next;
+		d->elfcorehdr_size = hdrs_sz;
+		image->elf_load_addr = next;
+		memcpy(prefix_alloc(&next, hdrs_sz), hdrs, hdrs_sz);
+
+		/*
+		 * Prepend elfcorehdr= rather than append it: the target image's
+		 * EFI stub runs its LoadOptions through efi_convert_cmdline(),
+		 * which truncates at COMMAND_LINE_SIZE back to the last blank. On
+		 * ACPI the command line is the only carrier of the elfcorehdr
+		 * address, so a trailing token could be dropped, leaving the crash
+		 * kernel without /proc/vmcore.
+		 */
+		crash_cmdline = kasprintf(GFP_KERNEL, "elfcorehdr=0x%llx %s",
+					  (u64)image->elf_load_addr, cmdline ?: "");
+		if (!crash_cmdline) {
+			ret = -ENOMEM;
+			goto out_free;
+		}
+		cmdline = crash_cmdline;
+		cmdline_len = strlen(crash_cmdline) + 1;
+		if (cmdline_len > COMMAND_LINE_SIZE) {
+			pr_err("crash kernel command line too long\n");
+			ret = -EINVAL;
+			goto out_free;
+		}
+	}
+#endif
 
 	if (acpi_disabled) {
 		void *dt = of_kexec_alloc_and_setup_fdt(image, 0, 0, cmdline, 0);
@@ -794,6 +1040,7 @@ static void *kexec_efi_load(struct kimage *image, char *kernel,
 	}
 	kfree(regions);
 	kfree(tables);
+	kfree(crash_cmdline);
 
 	/* Prepare the MMU configuration for the resume trampoline */
 	d->resume->mair = read_sysreg(mair_el1);
@@ -819,6 +1066,7 @@ static void *kexec_efi_load(struct kimage *image, char *kernel,
 out_free:
 	kfree(regions);
 	kfree(tables);
+	kfree(crash_cmdline);
 	kexec_efi_free(d);
 	return ERR_PTR(ret);
 }
